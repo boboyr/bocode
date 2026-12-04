@@ -1,0 +1,32 @@
+name: Release APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'release/bocode_1.15.0.apk'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=v1.15.0
+          TITLE="bocode 1.15.0"
+          NOTES="bocode 1.15.0（arm64-v8a）。完整源码与构建说明见 README。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/bocode_1.15.0.apk --clobber
+          else
+            gh release create "$TAG" release/bocode_1.15.0.apk \
+              --title "$TITLE" --notes "$NOTES" --latest
+          fi
