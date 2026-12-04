@@ -87,7 +87,23 @@ const char* cnf_package_for(const std::string& cmd) {
 namespace {
 
 int emit_sh(void) {
-  // 共用转发器：先看 PATH 上有没有真的装上，有就直接 exec，没有才提示。
+  // bash：原生支持 command_not_found_handle，比逐个定义函数更可靠
+  // （别名在非交互/脚本里不展开，函数还会挡住 `command -v` 的判断）。
+  wrln("if [ -n \"$BASH_VERSION\" ]; then");
+  wrln("  command_not_found_handle() {");
+  wrln("    __b_cmd=$1; shift");
+  wrln("    case \"$__b_cmd\" in");
+  for (const auto& h : kHints) {
+    if (is_applet(h.cmd)) continue;
+    wrln("      " + std::string(h.cmd) + ") echo \"The program '$__b_cmd' is not installed. To install it, run:\" >&2;"
+         " echo '  pkg install " + h.pkg + "' >&2; return 127 ;;");
+  }
+  wrln("      *) echo \"bash: $__b_cmd: command not found\" >&2;");
+  wrln("         echo \"Try 'apt search $__b_cmd'.\" >&2; return 127 ;;");
+  wrln("    esac");
+  wrln("  }");
+  wrln("else");
+  // mksh（$USR/bin/sh）：不支持 command_not_found_handle，继续用函数 + whence。
   wrln("__boterm_cnf() {");
   wrln("  __b_cmd=$1; __b_pkg=$2; shift 2");
   wrln("  __b_p=$(whence -p \"$__b_cmd\" 2>/dev/null) && { \"$__b_p\" \"$@\"; return $?; }");
@@ -105,6 +121,7 @@ int emit_sh(void) {
       wrln("alias '" + c + "=__boterm_cnf " + c + " " + h.pkg + "'");
     }
   }
+  wrln("fi");
   return 0;
 }
 

@@ -37,6 +37,8 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <ctime>
 
 namespace {
 
@@ -720,6 +722,88 @@ void dl_progress(size_t received, size_t total, int idle_secs, void* p) {
 }
 }  // namespace
 
+namespace {
+
+/// $USR/bin/curl 或 PATH 上的 curl；有就用它下载（OpenSSL，比内进程快）。
+std::string curl_path() {
+  const char* usr = std::getenv("USR");
+  if (usr && *usr) {
+    const std::string p = std::string(usr) + "/bin/curl";
+    if (::access(p.c_str(), X_OK) == 0) return p;
+  }
+  const char* path = std::getenv("PATH");
+  if (path == nullptr) return std::string();
+  std::string all(path);
+  std::size_t start = 0;
+  while (start <= all.size()) {
+    const std::size_t colon = all.find(':', start);
+    const std::string dir = all.substr(
+        start, colon == std::string::npos ? std::string::npos : colon - start);
+    if (!dir.empty()) {
+      const std::string p = dir + "/curl";
+      if (::access(p.c_str(), X_OK) == 0) return p;
+    }
+    if (colon == std::string::npos) break;
+    start = colon + 1;
+  }
+  return std::string();
+}
+
+/// 跑 curl 下载，同时轮询文件大小打印进度（curl 自己静音，避免进度打两遍）。
+bool curl_to_file(const std::string& curl, const std::string& url, const std::string& dst,
+                  std::string& err, long long total, std::size_t already, DlCtx* ctx) {
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    err = "fork failed";
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, 1);
+      ::dup2(devnull, 2);
+      ::close(devnull);
+    }
+    ::execl(curl.c_str(), curl.c_str(), "-fsSL", "--connect-timeout", "20", "--retry", "2",
+            "-C", "-", "-o", dst.c_str(), url.c_str(), static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  struct stat st;
+  std::size_t last = already;
+  std::time_t grown = std::time(nullptr);
+  std::string why = "curl";
+  for (;;) {
+    int status = 0;
+    const pid_t w = ::waitpid(pid, &status, WNOHANG);
+    std::size_t now = last;
+    if (::stat(dst.c_str(), &st) == 0 && st.st_size > 0) {
+      now = static_cast<std::size_t>(st.st_size);
+    }
+    const std::time_t t = std::time(nullptr);
+    if (now != last) {
+      last = now;
+      grown = t;
+    }
+    const int idle = static_cast<int>(t - grown);
+    dl_progress(last, total > 0 ? static_cast<std::size_t>(total) : 0, idle > 1 ? idle : 0, ctx);
+    if (w == pid) {
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && last > 0) {
+        zc::wr("\n");
+        return true;
+      }
+      err = "curl exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+      return false;
+    }
+    if (w < 0) {
+      err = "waitpid failed";
+      return false;
+    }
+    ::usleep(150000);
+  }
+}
+
+}  // namespace
+
 bool fetch_to_file(const std::string& url, const std::string& dst,
                    std::string& err, const std::string& name, long long total) {
   DlCtx ctx{name};
@@ -732,6 +816,19 @@ bool fetch_to_file(const std::string& url, const std::string& dst,
     have = 0;
   }
   dl_progress(have, total > 0 ? (size_t)total : 0, 0, &ctx);  // 立刻显示，不让用户干等
+  // 最快通道：有 curl（OpenSSL）就交给它，进度由我们轮询文件大小打印，
+  // 避免 curl 自带进度条和 apt 进度「下载两次」的观感。失败再回落到内进程。
+  const char* no_curl = std::getenv("BOTERM_APT_NO_CURL");
+  if (!(no_curl != nullptr && *no_curl != '\0' && std::strcmp(no_curl, "0") != 0)) {
+    const std::string curl = curl_path();
+    if (!curl.empty()) {
+      std::string cerr_msg;
+      if (curl_to_file(curl, url, dst, cerr_msg, total, have, &ctx)) return true;
+      if (::stat(dst.c_str(), &st) == 0 && st.st_size > 0) {
+        have = static_cast<std::size_t>(st.st_size);
+      }
+    }
+  }
   // 流式写盘：不在内存囤整份 .deb，GB 级大包也不会 OOM/截断。
   // 断流时线路看门狗会判超时；这里自动重试，并从已下载的字节带 Range 续传，
   // 不再「一断就永久卡在 0%/38%」。

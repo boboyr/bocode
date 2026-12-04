@@ -41,9 +41,10 @@ namespace {
 constexpr char kTag[] = "BotermUsr";
 
 // 与 Java 版保持一致：改了农场/布局逻辑就 +1，设备上的老安装会重建一次。
-constexpr char kCliVersion[] = "10";
-constexpr char kToolchainsVersion[] = "6";
+constexpr char kCliVersion[] = "11";
+constexpr char kToolchainsVersion[] = "10";
 constexpr char kCliMarker[] = ".cli-version";
+constexpr char kFarmMarker[] = ".farm-version";
 constexpr char kToolchainsMarker[] = ".toolchains-version";
 constexpr char kZcli[] = "libzcli.so";
 constexpr char kAsset[] = "toolchains.tar.xz";
@@ -1215,7 +1216,49 @@ void MaybeWriteBashrc() {
   const std::string home = Join(g.files, "home");
   MakeDirs(home);
   const std::string rc = Join(home, ".bashrc");
+  // zcli 没有名为 zcli 的 applet，[ -x $USR/bin/zcli ] 恒假。用 buildEnv 里
+  // 的 $ZCLI（直接指向 libzcli.so）才能拿到命令表提示。
+  const std::string cnf =
+      "[ -n \"$ZCLI\" ] && [ -x \"$ZCLI\" ] && eval \"$(\"$ZCLI\" cnf --sh 2>/dev/null)\"\n";
   if (Exists(rc)) {
+    // 老版本生成的 .bashrc 没有命令提示钩子：原地补上，不动用户自己的内容。
+    std::string text = ReadText(rc, 1 << 20);
+    // 老版本把 cnf 行粘在了上一行末尾（缺换行），先拆开再判断。
+    const std::string glued = "alias ll='ls -l'[ -x";
+    const std::size_t g = text.find(glued);
+    if (g != std::string::npos) {
+      text.replace(g, glued.size(), "alias ll='ls -l'\n[ -x");
+    }
+    // 旧的两版 cnf 行都不对（曾用不存在的 $USR/bin/zcli，也缺换行）：整行替换。
+    bool replaced = false;
+    std::string out;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      const std::size_t nl = text.find('\n', start);
+      const std::string line = text.substr(
+          start, nl == std::string::npos ? std::string::npos : nl - start);
+      if (line.find("cnf --sh") != std::string::npos ||
+          line.find("USR/bin/zcli") != std::string::npos) {
+        if (!replaced) {
+          out += cnf;
+          replaced = true;
+        }
+      } else {
+        out += line;
+        out += '\n';
+      }
+      if (nl == std::string::npos) {
+        break;
+      }
+      start = nl + 1;
+    }
+    if (!replaced) {
+      if (!out.empty() && out.back() != '\n') {
+        out += '\n';
+      }
+      out += cnf;
+    }
+    WriteText(rc, out);
     return;
   }
   WriteText(rc,
@@ -1225,7 +1268,8 @@ void MaybeWriteBashrc() {
             "HISTSIZE=2000\n"
             "HISTFILESIZE=4000\n"
             "shopt -s histappend checkwinsize 2>/dev/null\n"
-            "alias ll='ls -l'\n");
+            "alias ll='ls -l'\n" +
+                cnf);
 }
 
 /// cmdline-tools 里的脚本 shebang 是 `#!/usr/bin/env sh`，Android 没有
@@ -1309,7 +1353,26 @@ std::string Ensure(AAssetManager* assets) {
   const std::string sig = std::string(kCliVersion) + ":" + std::to_string(st.st_size) + ":" + zcli +
                           ":" + std::to_string(static_cast<long long>(st.st_mtime));
   const std::string marker = Join(g.files, kCliMarker);
-  if (IsDir(Join(g.usr, "bin")) && ReadText(marker) == sig && FarmIsLive()) {
+  // 老归档里误带过一份真实 zcli（旧版命令表），会挡住农场链接：RebuildFarm
+  // 看到真实文件就跳过。每次启动都保证 $USR/bin/zcli 是指向 nativeLibraryDir
+  // 的链接，否则新 applet（如 cnf）永远链不上来。
+  // 命令表版本变了就重建农场（zcli 新增 applet 时必须重链，否则 cnf 之类
+  // 永远 404）。用 marker 里的 kCliVersion 判断，不再靠猜 zcli 是不是链接。
+  const std::string farmSig = std::string(kCliVersion) + ":" + zcli;
+  const std::string farmMarker = Join(g.files, kFarmMarker);
+  bool need_farm = ReadText(farmMarker) != farmSig;
+  // 旧版归档带过一套 ported apt（走外部 curl，进度/404 噪音重、下载慢）。
+  // 统一改用自研 apt：删掉这些真实文件，让农场重新链到 zcli。
+  {
+    for (const char* name : {"apt", "apt-get", "apt-cache", "apt-config", "apt-mark"}) {
+      const std::string path = Join(Join(g.usr, "bin"), name);
+      if (Exists(path) && ReadLink(path).empty()) {
+        ::unlink(path.c_str());
+        need_farm = true;
+      }
+    }
+  }
+  if (!need_farm && IsDir(Join(g.usr, "bin")) && ReadText(marker) == sig && FarmIsLive()) {
     if (g.report.rfind("CLI: 未初始化", 0) == 0) {
       g.report = Describe();
     }
@@ -1319,9 +1382,18 @@ std::string Ensure(AAssetManager* assets) {
   // 先落 toolchains（真实文件），再建农场：反过来会留下「链接已建、随后被
   // 真实 ELF 顶掉」的中间态。
   const std::string toolchains = ToolchainsEnsure(assets);
+  // zcli 入口必须先存在（真实文件或链接），否则农场链接全指向空气。
+  {
+    const std::string link = Join(Join(g.usr, "bin"), "zcli");
+    if (::access(link.c_str(), X_OK) != 0) {
+      MakeDirs(Join(g.usr, "bin"));
+      SymlinkForce(zcli, link);
+    }
+  }
   const std::vector<std::string> names = ListCommands(zcli);
   const int made = RebuildFarm(zcli, names);
   WriteText(marker, sig);
+  WriteText(farmMarker, farmSig);
   g.report = "CLI: 自研 zcli 就绪 · " + std::to_string(made) + " 个命令\n" + Describe();
   if (!toolchains.empty()) {
     g.report += "\nCLI: " + toolchains;
@@ -1361,6 +1433,9 @@ std::string BuildEnv() {
   line("HOME", home);
   line("TMPDIR", tmp);
   line("TERMINFO", Join(Join(g.usr, "share"), "terminfo"));
+  line("SSL_CERT_FILE", Join(Join(Join(g.usr, "etc"), "tls"), "cert.pem"));
+  line("CURL_CA_BUNDLE", Join(Join(Join(g.usr, "etc"), "tls"), "cert.pem"));
+  line("SSL_CERT_DIR", "/system/etc/security/cacerts");
   line("TERM", "xterm-256color");
   line("COLORTERM", "truecolor");
   line("LANG", "C.UTF-8");
