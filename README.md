@@ -4,13 +4,6 @@ bocode 是一个运行在 Android 手机上的 AI 编程助手：单 APK，内�
 
 当前版本：**1.15.0**（versionCode 40，minSdk 24，targetSdk 28）
 
-## 下载
-
-- **Release 下载（推荐）**：https://github.com/boboyr/bocode/releases/latest
-  - `bocode_1.15.0.apk`（release，仅 arm64-v8a，约 34.4 MB）
-- 仓库内备用文件：[release/bocode_1.15.0.apk](release/bocode_1.15.0.apk)
-- SHA-256：`7d2c7c8508ab490a258ff2650501643815c805f1ffbf00ce73d80208542cbdd9`
-
 ## 功能
 
 - **AI 编程助手**：多轮工具调用，读写文件、执行命令、搜索网页、查看图片、生成任务清单、向用户提问。
