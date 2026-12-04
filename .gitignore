@@ -1,0 +1,25 @@
+# Gradle / Android 构建产物
+.gradle/
+build/
+*/build/
+.cxx/
+.externalNativeBuild/
+.kotlin/
+captures/
+
+# IDE
+.idea/
+*.iml
+
+# 本机路径 / SDK 配置
+local.properties
+
+# 生成的安装包与签名文件
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# 系统杂项
+.DS_Store
+Thumbs.db
