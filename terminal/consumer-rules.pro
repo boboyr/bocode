@@ -1,0 +1,2 @@
+-keep class com.boterm.lib.BotermNative { *; }
+-keep class com.boterm.lib.BotermTerminalService { *; }

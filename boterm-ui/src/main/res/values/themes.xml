@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 终端页壳窗口底色与 HuxerUI C++ 主题一致（背景 #0E0E12、栏 #15161C）。
+         HuxerUIActivity 会把系统栏改透明并自管内容亮度，这里只是启动瞬间兜底。 -->
+    <style name="BotermTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0E0E12</item>
+        <item name="android:colorBackground">#FF0E0E12</item>
+        <item name="android:statusBarColor">#FF15161C</item>
+        <item name="android:navigationBarColor">#FF15161C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#FF3B82F6</item>
+    </style>
+</resources>

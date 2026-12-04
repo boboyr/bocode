@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">bocode</string>
+    <string name="acc_service_desc">允许 bocode 操控手机读取屏幕和执行操作</string>
+</resources>

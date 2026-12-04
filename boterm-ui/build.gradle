@@ -1,0 +1,133 @@
+import javax.inject.Inject
+
+plugins {
+    id 'com.android.library'
+}
+
+// HuxerUI 源码根（本地 checkout，见 THIRD_PARTY.md；C++ 框架静态库由
+// externalNativeBuild 从该源码编译并静态链进 libboterm.so）。
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def huxeruiRoot = localProps.getProperty('huxerui.dir')
+        ?: 'D:/zcodework/boterm/third_party/HuxerUI'
+
+// HuxerUI 每个 ABI 编译完都会在 HUXERUI_ANDROID_RESOURCE_OUTPUT_ROOT 下产出
+// <abi>/package/huxerui/resources.bin（框架内置资源）。这个任务把资源包提升为
+// 模块 assets（huxerui/resources.bin），运行时由 Java 壳读取。
+abstract class StageHuxerUIAssets extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getResourceRoots()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDirectory()
+
+    @Inject
+    abstract FileSystemOperations getFileSystemOperations()
+
+    @TaskAction
+    void stage() {
+        // resourceRoots 是 <resourceRoot>（其下 <abi>/package/huxerui/resources.bin），
+        // 也兼容直接指向 <abi>/package 的情况。
+        def found = []
+        resourceRoots.files.each { root ->
+            if (root.isFile()) return
+            def pkg = new File(root, 'package')
+            if (new File(pkg, 'huxerui/resources.bin').isFile()) {
+                found << pkg
+                return
+            }
+            root.listFiles()?.each { abi ->
+                def sub = new File(abi, 'package')
+                if (new File(sub, 'huxerui/resources.bin').isFile()) {
+                    found << sub
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            throw new GradleException('HuxerUI resource package is missing from the built ABIs')
+        }
+        fileSystemOperations.sync {
+            from found.getAt(0)
+            into outputDirectory
+        }
+    }
+}
+
+android {
+    namespace 'com.boterm.app'
+    compileSdk 36
+    // 钉住 NDK：HuxerUI 源码编译按这个版本校验。
+    ndkVersion '30.0.16248370'
+
+    defaultConfig {
+        minSdk 24
+        consumerProguardFiles 'consumer-rules.pro'
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_static',
+                        "-DHUXERUI_ROOT_DIR=${huxeruiRoot}",
+                        '-DHUXERUI_BUILD_SHARED=OFF',
+                        '-DHUXERUI_BUILD_STATIC=ON',
+                        '-DHUXERUI_BUILD_TESTS=OFF',
+                        '-DHUXERUI_BUILD_EXAMPLES=OFF'
+            }
+        }
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += ['lib/**/libc++_shared.so']
+        }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def resourceRoot = layout.buildDirectory.dir("generated/huxerui/resources/${variant.name}").get().asFile
+    variant.externalNativeBuild.arguments.add("-DHUXERUI_ANDROID_RESOURCE_OUTPUT_ROOT=${resourceRoot}")
+
+    def nativeTaskName = "externalNativeBuild${variant.name.capitalize()}"
+    def stageAssets = tasks.register("stageHuxerUI${variant.name.capitalize()}Assets", StageHuxerUIAssets) {
+        resourceRoots.from(resourceRoot)
+        outputDirectory.set(layout.buildDirectory.dir("generated/huxerui/staged-assets/${variant.name}"))
+    }
+    // native 构建任务在 projectsEvaluated 后才齐：那时再挂依赖，保证
+    // resources.bin 产出先于 assets 舞台任务。
+    gradle.projectsEvaluated {
+        def nativeTask = tasks.findByName(nativeTaskName)
+        if (nativeTask != null) {
+            stageAssets.get().dependsOn(nativeTask)
+        }
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(stageAssets) { it.outputDirectory }
+}
+
+dependencies {
+    // libboterm-core.so（Zig 终端核心）+ libzcli.so + BotermNative $USR 引导声明
+    api project(':terminal')
+    // org.huxerui.* Java 壳类（HuxerUIActivity 等）；C++ 运行时静态链在 libboterm.so
+    implementation files('libs/huxerui-classes.jar')
+}

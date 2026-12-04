@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 这个模块现在只剩两样东西：assets/toolchains.tar.xz 和交叉编译出来的
+         libzcli.so。终端会话（PTY + VT 网格）完全在 libboterm.so 的 C++ 里，
+         没有 Service、没有 AIDL、没有终端 View —— 所以清单是空的。 -->
+
+</manifest>

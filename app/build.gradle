@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.bocode.app'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.bocode.app'
+        minSdk 24
+        // 临时探针：验证 vivo 是否按 targetSdk 回收无障碍
+        // 与 boterm 一致钉在 28：targetSdk>=29 进入 untrusted_app_29+ 域后
+        // SELinux 关闭 execute_app_data，$USR/bin 的移植命令无法执行。
+        targetSdk 28
+        versionCode 40
+        versionName '1.15.0'
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        disable 'ExpiredTargetSdkVersion'
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation project(':terminal')
+    implementation project(':boterm-ui')
+}
+dependencies {
+    implementation 'com.github.mwiede:jsch:0.2.20'
+}

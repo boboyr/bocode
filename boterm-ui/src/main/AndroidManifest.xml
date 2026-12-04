@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- HuxerUI 终端页：整个界面由 libboterm.so 里的 C++ Runtime 合成。
+             会话活在应用进程的 PtyHost 里，Activity 销毁重建不打断下载。 -->
+        <activity
+            android:name=".TerminalActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboardHidden|density"
+            android:theme="@style/BotermTheme"
+            android:windowSoftInputMode="adjustResize" />
+        <!-- 常驻通知栏：会话数 / 唤醒锁 / 退出，后台与熄屏时命令继续跑。 -->
+        <service
+            android:name=".BotermKeepAliveService"
+            android:exported="false" />
+        <!-- 通知栏远程输入（ADB 配对码）：进程被回收后也能唤起处理。 -->
+        <receiver
+            android:name=".AdbPairReceiver"
+            android:exported="true" />
+    </application>
+
+</manifest>

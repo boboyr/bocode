@@ -1,0 +1,176 @@
+plugins {
+    id 'com.android.library'
+}
+
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def zigExe = localProps.getProperty('zig.exe') ?: 'zig'
+def ndkDir = localProps.getProperty('ndk.dir') ?: "${System.getenv('ANDROID_NDK_HOME')}"
+
+android {
+    namespace 'com.boterm.lib'
+    compileSdk 36
+
+    defaultConfig {
+        minSdk 24
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        aidl true
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ["${layout.buildDirectory.get().asFile}/zig"]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zig cross compilation: one static-linked .so per ABI, no CMake involved.
+// ---------------------------------------------------------------------------
+def zigSrcDir = file('src/main/zig')
+def zigOutDir = layout.buildDirectory.dir('zig')
+def ndkSysroot = file("${ndkDir}/toolchains/llvm/prebuilt/windows-x86_64/sysroot")
+
+def zigAbis = [
+        'arm64-v8a': [triple: 'aarch64-linux-android', api: '24'],
+        'x86_64'   : [triple: 'x86_64-linux-android', api: '24'],
+]
+
+tasks.register('buildBotermNative') {
+    group = 'build'
+    description = 'Cross-compiles the Zig terminal core (PTY + VT renderer) for Android.'
+    inputs.dir(zigSrcDir)
+    inputs.property('zigExe', zigExe)
+    outputs.dir(zigOutDir)
+
+    doLast {
+        def outRoot = zigOutDir.get().asFile
+        zigAbis.each { abi, cfg ->
+            def abiOut = new File(outRoot, abi)
+            abiOut.mkdirs()
+            def libcFile = new File(outRoot, "libc-${abi}.txt")
+            libcFile.text = """include_dir=${ndkSysroot}/usr/include
+sys_include_dir=${ndkSysroot}/usr/include
+crt_dir=${ndkSysroot}/usr/lib/${cfg.triple}/${cfg.api}
+msvc_lib_dir=
+kernel32_lib_dir=
+gcc_dir=
+"""
+            def outSo = new File(abiOut, 'libboterm-core.so')
+            def cmd = [zigExe, 'build-lib', new File(zigSrcDir, 'main.zig').absolutePath,
+                       '-dynamic', '-fPIC', '-O', 'ReleaseSmall', '-fstrip', '-lc',
+                       '--name', 'boterm-core',
+                       '-target', "${cfg.triple}.${cfg.api}".toString(),
+                       '--libc', libcFile.absolutePath,
+                       '-I', "${ndkSysroot}/usr/include",
+                       '-I', "${ndkSysroot}/usr/include/${cfg.triple}",
+                       '-L', "${ndkSysroot}/usr/lib/${cfg.triple}/${cfg.api}",
+                       "-femit-bin=${outSo.absolutePath}".toString()]
+            def cmdStrings = cmd.collect { it.toString() }
+            println "zig: ${cmdStrings.join(' ')}"
+            def proc = new ProcessBuilder(cmdStrings).redirectErrorStream(true).start()
+            proc.inputStream.eachLine { println "  $it" }
+            def rc = proc.waitFor()
+            if (rc != 0) {
+                throw new GradleException("zig build failed for ${abi} (exit ${rc})")
+            }
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn 'buildBotermNative' }
+
+// ---------------------------------------------------------------------------
+// zcli: the project's own C++17 multitool, cross-compiled for each ABI with
+// the NDK clang and dropped next to libboterm-core.so. It is named libzcli.so so
+// the package manager extracts it into nativeLibraryDir, where it is
+// executable; CliRuntime then builds the applet symlink farm.
+// ---------------------------------------------------------------------------
+def cliSrcDir = file("${rootProject.projectDir}/tools/cli/src")
+def cliOutDir = layout.buildDirectory.dir('zcli')
+
+tasks.register('buildZcli') {
+    group = 'build'
+    description = 'Cross-compiles zcli (one self-contained command binary) for each ABI.'
+    inputs.dir(cliSrcDir)
+    // 上游归档也是链接期输入：换了归档必须重链，否则 APK 里还是旧二进制
+    inputs.files(fileTree("${rootProject.projectDir}/tools/third_party") {
+        include 'lib/*.a', 'lib-x86_64/*.a'
+    })
+    outputs.dir(cliOutDir)
+    // copy 到 jniLibs 目录这一步必须算进输出：不然删掉 build/zig/<abi>/libzcli.so
+    // 之后任务仍被判 up-to-date，打出来的 APK 会直接缺命令二进制。
+    outputs.files(zigAbis.keySet().collect { new File(zigOutDir.get().asFile, it + '/libzcli.so') })
+
+    doLast {
+        def outRoot = cliOutDir.get().asFile
+        def toolchain = "${ndkDir}/toolchains/llvm/prebuilt/windows-x86_64"
+        def tp = file("${rootProject.projectDir}/tools/third_party")
+        def sources = fileTree(cliSrcDir) { include '*.cpp' }.files.collect { it.absolutePath }
+        // Upstream compression/TLS archives, cross-compiled from source by the
+        // porting tree. They are link-time inputs only: zcli stays one file.
+        def archives = { libdir ->
+            ['libmbed.a', 'liblzma.a', 'libzstd.a', 'libz.a', 'libbz2.a'].collect {
+                new File(tp, libdir + '/' + it).absolutePath
+            }
+        }
+        zigAbis.each { abi, cfg ->
+            def libdir = abi == 'x86_64' ? 'lib-x86_64' : 'lib'
+            def exe = new File("$toolchain/bin", "${cfg.triple}${cfg.api}-clang++.cmd".toString())
+            def out = new File(outRoot, abi)
+            out.mkdirs()
+            def stdlib = ["$toolchain/sysroot/usr/lib/${cfg.triple}/libc++_static.a",
+                          "$toolchain/sysroot/usr/lib/${cfg.triple}/libc++abi.a"]
+            def cmd = ['cmd.exe', '/c', exe.absolutePath,
+                       '-std=c++17', '-O2', '-s', '-Wall', '-Wextra',
+                       '-ffunction-sections', '-fdata-sections',
+                       // libc++ static, but link against system bionic: a fully
+                       // static ELF cannot reach Android's DNS proxy
+                       // (libnetd_client is only injected for dynamic links).
+                       '-nostdlib++'] + stdlib +
+                      ['-I', new File(tp, 'include').absolutePath] + sources +
+                      archives(libdir) +
+                      ['-Wl,--gc-sections', '-Wl,-z,max-page-size=16384',
+                       '-o', new File(out, 'libzcli.so').absolutePath]
+            println "zcli: ${cmd.join(' ')}"
+            // Groovy 的 GString / File 混合列表不能直接喂给 ProcessBuilder。
+            def proc = new ProcessBuilder(cmd.collect { it.toString() })
+                    .redirectErrorStream(true).start()
+            proc.inputStream.eachLine { println "  $it" }
+            def rc = proc.waitFor()
+            if (rc != 0) {
+                throw new GradleException("zcli build failed for ${abi} (exit ${rc})")
+            }
+            copy {
+                from new File(out, 'libzcli.so')
+                into new File(zigOutDir.get().asFile, abi)
+            }
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn 'buildZcli' }
+
+// ---------------------------------------------------------------------------
+// $USR 准备逻辑：XZ 流式解压 + tar 落盘 + applet 链接农场 + 环境变量，全部在
+// C++ 里（src/main/cpp/usr.cpp），产出一个很小的 libboterm-usr.so。原来这套
+// 是 CliRuntime.java + Toolchains.java（900 多行 Java + XZ for Java 的 jar）。
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// assets/toolchains.tar.xz 现在由 libboterm.so（app 模块的 C++）自己流式解开：
+// XZ 交给随包发布的 zcli（它把上游 liblzma 静态链进去了），tar 头解析是
+// usr.cpp 里的 ustar/GNU/PAX 读取器。不再需要 XZ for Java 的 jar。
+// ---------------------------------------------------------------------------
+dependencies {
+}
